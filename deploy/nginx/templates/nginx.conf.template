@@ -1,0 +1,243 @@
+# =============================================================================
+# Tushara - nginx.conf
+#
+# Rendered by the official nginx image's envsubst entrypoint:
+#   ${PRIMARY_DOMAIN}  -> [YOUR_PRIMARY_DOMAIN]
+#   ${MERCH_DOMAIN}    -> [YOUR_MERCH_SUBDOMAIN]
+# (only variables defined in the container environment are substituted, so
+#  nginx runtime variables such as $host are left untouched)
+#
+# Both hostnames proxy to the same Next.js upstream; the app's middleware
+# routes [YOUR_MERCH_SUBDOMAIN] into the /shop route tree by Host header.
+# =============================================================================
+
+user  nginx;
+worker_processes  auto;
+worker_rlimit_nofile 65535;
+pid   /var/run/nginx.pid;
+
+events {
+    worker_connections  4096;
+    multi_accept on;
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+
+    server_tokens off;
+    sendfile      on;
+    tcp_nopush    on;
+    tcp_nodelay   on;
+    keepalive_timeout 65;
+    client_max_body_size 1m;
+    client_body_timeout 15s;
+    client_header_timeout 15s;
+    send_timeout 30s;
+
+    log_format main '$remote_addr - [$time_local] "$host" "$request" $status $body_bytes_sent '
+                    '"$http_referer" "$http_user_agent" rt=$request_time uct=$upstream_connect_time';
+    access_log /var/log/nginx/access.log main;
+    error_log  /var/log/nginx/error.log warn;
+
+    # ---- Compression --------------------------------------------------------
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css text/xml application/json application/javascript
+               application/xml application/rss+xml image/svg+xml font/woff2;
+
+    # ---- Real client IP behind Cloudflare (proxied DNS) ----------------------
+    # Keep in sync with https://www.cloudflare.com/ips/
+    set_real_ip_from 173.245.48.0/20;
+    set_real_ip_from 103.21.244.0/22;
+    set_real_ip_from 103.22.200.0/22;
+    set_real_ip_from 103.31.4.0/22;
+    set_real_ip_from 141.101.64.0/18;
+    set_real_ip_from 108.162.192.0/18;
+    set_real_ip_from 190.93.240.0/20;
+    set_real_ip_from 188.114.96.0/20;
+    set_real_ip_from 197.234.240.0/22;
+    set_real_ip_from 198.41.128.0/17;
+    set_real_ip_from 162.158.0.0/15;
+    set_real_ip_from 104.16.0.0/13;
+    set_real_ip_from 104.24.0.0/14;
+    set_real_ip_from 172.64.0.0/13;
+    set_real_ip_from 131.0.72.0/22;
+    set_real_ip_from 2400:cb00::/32;
+    set_real_ip_from 2606:4700::/32;
+    set_real_ip_from 2803:f800::/32;
+    set_real_ip_from 2405:b500::/32;
+    set_real_ip_from 2405:8100::/32;
+    set_real_ip_from 2a06:98c0::/29;
+    set_real_ip_from 2c0f:f248::/32;
+    real_ip_header CF-Connecting-IP;
+
+    # ---- Edge rate limiting (the app applies its own sliding windows too) ----
+    limit_req_zone  $binary_remote_addr zone=general:10m rate=20r/s;
+    limit_req_zone  $binary_remote_addr zone=api:10m     rate=10r/s;
+    limit_req_zone  $binary_remote_addr zone=forms:10m   rate=6r/m;
+    limit_conn_zone $binary_remote_addr zone=perip:10m;
+    limit_req_status 429;
+    limit_conn_status 429;
+
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        ''      close;
+    }
+
+    upstream tushara_app {
+        server app:3000;
+        keepalive 32;
+    }
+
+    proxy_cache_path /var/cache/nginx/static levels=1:2 keys_zone=static_cache:20m
+                     max_size=1g inactive=7d use_temp_path=off;
+
+    # ---- TLS ----------------------------------------------------------------
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:20m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+    ssl_stapling on;
+    ssl_stapling_verify on;
+    resolver 1.1.1.1 1.0.0.1 valid=300s;
+    resolver_timeout 5s;
+
+    # One SAN certificate covers apex, www and the merch subdomain.
+    ssl_certificate         /etc/letsencrypt/live/${PRIMARY_DOMAIN}/fullchain.pem;
+    ssl_certificate_key     /etc/letsencrypt/live/${PRIMARY_DOMAIN}/privkey.pem;
+    ssl_trusted_certificate /etc/letsencrypt/live/${PRIMARY_DOMAIN}/chain.pem;
+
+    # ---- Shared proxy settings ----------------------------------------------
+    proxy_http_version 1.1;
+    proxy_set_header Host              $host;
+    proxy_set_header X-Real-IP         $remote_addr;
+    proxy_set_header X-Forwarded-For   $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Host  $host;
+    proxy_set_header Upgrade           $http_upgrade;
+    proxy_set_header Connection        $connection_upgrade;
+    proxy_connect_timeout 5s;
+    proxy_read_timeout    60s;
+    proxy_buffers 16 32k;
+    proxy_buffer_size 32k;
+
+    # Security headers are owned by nginx for proxied traffic (the app sends
+    # the same set for non-nginx deployments; hide them to avoid duplicates).
+    # The nonce-based Content-Security-Policy stays with the app (per request).
+    proxy_hide_header X-Powered-By;
+    proxy_hide_header Strict-Transport-Security;
+    proxy_hide_header X-Frame-Options;
+    proxy_hide_header X-Content-Type-Options;
+    proxy_hide_header Referrer-Policy;
+
+    # ---- :80 -> ACME challenges + HTTPS redirect ----------------------------
+    server {
+        listen 80 default_server;
+        listen [::]:80 default_server;
+        server_name ${PRIMARY_DOMAIN} www.${PRIMARY_DOMAIN} ${MERCH_DOMAIN};
+
+        location ^~ /.well-known/acme-challenge/ {
+            root /var/www/certbot;
+            default_type text/plain;
+        }
+
+        location / {
+            return 301 https://$host$request_uri;
+        }
+    }
+
+    # ---- Reject TLS for unknown hostnames -----------------------------------
+    server {
+        listen 443 ssl default_server;
+        listen [::]:443 ssl default_server;
+        ssl_reject_handshake on;
+    }
+
+    # ---- www -> apex ----------------------------------------------------------
+    server {
+        listen 443 ssl;
+        listen [::]:443 ssl;
+        http2 on;
+        server_name www.${PRIMARY_DOMAIN};
+        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+        return 301 https://${PRIMARY_DOMAIN}$request_uri;
+    }
+
+    # ---- [YOUR_PRIMARY_DOMAIN] + [YOUR_MERCH_SUBDOMAIN] -----------------------
+    server {
+        listen 443 ssl;
+        listen [::]:443 ssl;
+        http2 on;
+        server_name ${PRIMARY_DOMAIN} ${MERCH_DOMAIN};
+
+        add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+        limit_conn perip 50;
+
+        # Block dotfiles and common probe paths
+        location ~ /\.(?!well-known) { deny all; return 404; }
+        location ~* \.(env|git|sql|bak|ini|log)$ { deny all; return 404; }
+
+        # Immutable hashed build assets (Next sends immutable Cache-Control)
+        location /_next/static/ {
+            proxy_cache static_cache;
+            proxy_cache_valid 200 365d;
+            proxy_cache_use_stale error timeout updating;
+            proxy_pass http://tushara_app;
+            access_log off;
+        }
+
+        # Optimised images (WebP / AVIF negotiated by Accept header)
+        location /_next/image {
+            proxy_cache static_cache;
+            proxy_cache_key "$scheme$host$request_uri$http_accept";
+            proxy_cache_valid 200 7d;
+            proxy_cache_use_stale error timeout updating;
+            proxy_pass http://tushara_app;
+        }
+
+        # Public media (video, artwork, audio previews)
+        location /media/ {
+            proxy_cache static_cache;
+            proxy_cache_valid 200 7d;
+            proxy_hide_header Cache-Control;
+            expires 7d;
+            proxy_force_ranges on;
+            proxy_pass http://tushara_app;
+            access_log off;
+        }
+
+        # Contact / booking form: strict per-IP throttle
+        location = /api/contact {
+            limit_req zone=forms burst=3 nodelay;
+            client_max_body_size 32k;
+            proxy_pass http://tushara_app;
+        }
+
+        # PhonePe server-to-server callback
+        location /api/webhooks/ {
+            limit_req zone=api burst=20 nodelay;
+            client_max_body_size 64k;
+            proxy_pass http://tushara_app;
+        }
+
+        location /api/ {
+            limit_req zone=api burst=30 nodelay;
+            proxy_pass http://tushara_app;
+        }
+
+        location / {
+            limit_req zone=general burst=60 nodelay;
+            proxy_pass http://tushara_app;
+        }
+    }
+}

@@ -1,0 +1,128 @@
+import NextAuth from "next-auth";
+import Credentials from "next-auth/providers/credentials";
+import { PrismaAdapter } from "@auth/prisma-adapter";
+import crypto from "crypto";
+import { authConfig } from "@/auth.config";
+import { prisma } from "@/lib/db";
+import { isWhitelistedAdmin } from "@/lib/auth/admin-emails";
+
+function hashProofToken(token: string) {
+  const pepper = process.env.OTP_PEPPER ?? process.env.AUTH_SECRET ?? "";
+  return crypto.createHash("sha256").update(`${token}:${pepper}`).digest("hex");
+}
+
+function phonePlaceholderEmail(phone: string) {
+  const digits = phone.replace(/\D/g, "");
+  return `phone_${digits}@phone.tushara.invalid`;
+}
+
+export const { handlers, auth, signIn, signOut } = NextAuth({
+  ...authConfig,
+  adapter: PrismaAdapter(prisma),
+  providers: [
+    ...(authConfig.providers ?? []),
+    Credentials({
+      id: "otp",
+      name: "Email or Mobile OTP",
+      credentials: {
+        proofToken: { label: "Proof Token", type: "text" },
+      },
+      async authorize(credentials) {
+        const proofToken =
+          typeof credentials?.proofToken === "string" ? credentials.proofToken.trim() : "";
+        if (!proofToken) return null;
+
+        const codeHash = hashProofToken(proofToken);
+
+        // Atomically consume the single-use proof token so replays cannot race.
+        const consumed = await prisma.verificationOtp.updateMany({
+          where: {
+            channel: "VERIFIED_PROOF",
+            codeHash,
+            consumedAt: null,
+            expiresAt: { gt: new Date() },
+          },
+          data: { consumedAt: new Date() },
+        });
+
+        if (consumed.count !== 1) return null;
+
+        const record = await prisma.verificationOtp.findFirst({
+          where: { channel: "VERIFIED_PROOF", codeHash },
+          orderBy: { consumedAt: "desc" },
+        });
+
+        if (!record) return null;
+
+        const isEmail = record.identifier.includes("@");
+
+        if (isEmail) {
+          const email = record.identifier.trim().toLowerCase();
+          let user = await prisma.user.findUnique({ where: { email } });
+
+          if (!user) {
+            user = await prisma.user.create({
+              data: {
+                email,
+                emailVerified: new Date(),
+                role: isWhitelistedAdmin(email) ? "ADMIN" : "CUSTOMER",
+              },
+            });
+          } else if (!user.emailVerified) {
+            user = await prisma.user.update({
+              where: { id: user.id },
+              data: { emailVerified: new Date() },
+            });
+          }
+
+          return user;
+        }
+
+        const phone = record.identifier.trim();
+        let user = await prisma.user.findUnique({ where: { phone } });
+
+        if (!user) {
+          const fallbackEmail = phonePlaceholderEmail(phone);
+          user = await prisma.user.create({
+            data: {
+              email: fallbackEmail,
+              phone,
+              phoneVerified: new Date(),
+              role: "CUSTOMER",
+            },
+          });
+        } else if (!user.phoneVerified) {
+          user = await prisma.user.update({
+            where: { id: user.id },
+            data: { phoneVerified: new Date() },
+          });
+        }
+
+        return user;
+      },
+    }),
+  ],
+  callbacks: {
+    ...authConfig.callbacks,
+    async jwt({ token, user }) {
+      // `user` is only present on the sign-in request.
+      if (user?.id) {
+        let role = (user as { role?: "ADMIN" | "CUSTOMER" }).role ?? "CUSTOMER";
+        if (isWhitelistedAdmin(user.email) && role !== "ADMIN") {
+          await prisma.user.update({ where: { id: user.id }, data: { role: "ADMIN" } });
+          role = "ADMIN";
+        }
+        token.uid = user.id;
+        token.role = role;
+      }
+      return token;
+    },
+  },
+  events: {
+    async createUser({ user }) {
+      if (user.id && isWhitelistedAdmin(user.email)) {
+        await prisma.user.update({ where: { id: user.id }, data: { role: "ADMIN" } });
+      }
+    },
+  },
+});

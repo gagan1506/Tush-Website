@@ -1,0 +1,122 @@
+# =============================================================================
+# Tushara production stack
+#
+#   nginx    : TLS termination, [YOUR_PRIMARY_DOMAIN] + [YOUR_MERCH_SUBDOMAIN]
+#   app      : Next.js standalone (serves both hosts, routes by Host header)
+#   migrate  : one-shot schema migration + RLS policies (runs before app)
+#   db       : PostgreSQL 16 (private network only, never published)
+#   certbot  : Let's Encrypt renewal loop
+#
+# Usage:
+#   cp .env.example .env   # fill every [PLACEHOLDER]
+#   ./scripts/init-letsencrypt.sh   # first time only
+#   docker compose up -d --build
+# =============================================================================
+
+name: tushara
+
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:?set DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+      POSTGRES_DB: ${DB_NAME:?set DB_NAME}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres/init-app-role.sh:/docker-entrypoint-initdb.d/10-init-app-role.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [backend]
+    security_opt: ["no-new-privileges:true"]
+    shm_size: 256mb
+
+  migrate:
+    image: ${MIGRATOR_IMAGE:-ghcr.io/your-org/tushara-migrator}:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      target: migrator
+    environment:
+      # Owner connection: migrations and RLS DDL. Never given to the app.
+      DATABASE_URL: ${MIGRATION_DATABASE_URL:?set MIGRATION_DATABASE_URL}
+      SEED_ON_DEPLOY: ${SEED_ON_DEPLOY:-false}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [backend]
+    restart: "no"
+
+  app:
+    image: ${APP_IMAGE:-ghcr.io/your-org/tushara}:${IMAGE_TAG:-latest}
+    build:
+      context: .
+      target: runner
+      args:
+        NEXT_PUBLIC_PRIMARY_DOMAIN: ${NEXT_PUBLIC_PRIMARY_DOMAIN}
+        NEXT_PUBLIC_MERCH_DOMAIN: ${NEXT_PUBLIC_MERCH_DOMAIN}
+        NEXT_PUBLIC_PROTOCOL: ${NEXT_PUBLIC_PROTOCOL:-https}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      # Least-privilege runtime role; Row Level Security is enforced for it.
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/.next/cache
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    networks: [backend, frontend]
+    expose: ["3000"]
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PRIMARY_DOMAIN: ${PRIMARY_DOMAIN:?set PRIMARY_DOMAIN}
+      MERCH_DOMAIN: ${MERCH_DOMAIN:?set MERCH_DOMAIN}
+      # Render templates/nginx.conf.template -> /etc/nginx/nginx.conf
+      NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx
+    volumes:
+      - ./deploy/nginx/templates:/etc/nginx/templates:ro
+      - ./deploy/certbot/conf:/etc/letsencrypt:ro
+      - ./deploy/certbot/www:/var/www/certbot:ro
+      - nginx-cache:/var/cache/nginx
+    networks: [frontend]
+
+  certbot:
+    image: certbot/certbot:v2.11.0
+    restart: unless-stopped
+    volumes:
+      - ./deploy/certbot/conf:/etc/letsencrypt
+      - ./deploy/certbot/www:/var/www/certbot
+    entrypoint: >-
+      sh -c "trap exit TERM;
+      while :; do certbot renew --webroot -w /var/www/certbot --quiet; sleep 12h & wait $${!}; done"
+    networks: [frontend]
+
+volumes:
+  pgdata:
+  nginx-cache:
+
+networks:
+  frontend:
+  backend:
+    internal: true
